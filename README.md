@@ -74,7 +74,7 @@ Click the TrueClose icon in the menu bar to **Pause/Resume**, open **Settings**,
 ## Build from source
 
 ```bash
-git clone [https://github.com/nhatnam7kz/TrueClose.git](https://github.com/nhatnam7kz/TrueClose.git)
+git clone https://github.com/nhatnam7kz/TrueClose.git
 cd TrueClose
 ./build.sh
 ```
