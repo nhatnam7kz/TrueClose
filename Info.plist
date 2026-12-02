@@ -17,11 +17,11 @@
 
     <!--Đổi tên phiên bản vd 1.0.x-->
     <key>CFBundleShortVersionString</key>
-    <string>1.2.3</string>
+    <string>2.0.0</string>
 
     <!--Tăng +1 mỗi lần build-->
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>9</string>
     
     
     <key>LSMinimumSystemVersion</key>

@@ -4,7 +4,6 @@ import ApplicationServices
 import ServiceManagement
 import UniformTypeIdentifiers
 import CoreGraphics
-import ScreenCaptureKit
 
 extension Notification.Name {
     static let autoQuitMenuBarVisibilityChanged = Notification.Name("autoQuitMenuBarVisibilityChanged")
@@ -96,7 +95,6 @@ class AppState: ObservableObject {
     }
 
     @Published var isAccessibilityGranted: Bool = false
-    @Published var isScreenRecordingGranted: Bool = false
     @Published var selectedSettingsTab: Int = 0
 
     init() {
@@ -119,7 +117,6 @@ class AppState: ObservableObject {
         self.whitelistApps = UserDefaults.standard.stringArray(forKey: "whitelistAppList") ?? []
 
         checkAccessibility()
-        checkScreenRecording()
     }
 
     // OPTIMIZED: chỉ ghi/publish khi giá trị thực sự đổi, tránh trigger lại
@@ -134,32 +131,6 @@ class AppState: ObservableObject {
     func promptAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
-    }
-
-    // OPTIMIZED: tương tự checkAccessibility(), chỉ publish khi có thay đổi thật.
-    func checkScreenRecording() {
-        if #available(macOS 11.0, *) {
-            let granted = CGPreflightScreenCaptureAccess()
-            if granted != isScreenRecordingGranted {
-                isScreenRecordingGranted = granted
-            }
-        } else {
-            if !isScreenRecordingGranted {
-                isScreenRecordingGranted = true
-            }
-        }
-    }
-
-    func promptScreenRecording() {
-        if #available(macOS 11.0, *) {
-            if CGPreflightScreenCaptureAccess() { return }
-            let requested = CGRequestScreenCaptureAccess()
-            if !requested {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-        }
     }
 
     func configureLaunchAtLogin(_ enabled: Bool) {
@@ -231,7 +202,6 @@ class AppState: ObservableObject {
 class AutoQuitMonitor {
     private weak var appState: AppState?
     private var timer: Timer?
-    private var scKitTimer: Timer?
 
     private var everHadWindow: Set<pid_t> = []
     private var zeroWindowSince: [pid_t: Date] = [:]
@@ -249,8 +219,6 @@ class AutoQuitMonitor {
     private var knownFullscreenPids: Set<pid_t> = []
     private var knownWindowIDs: [pid_t: Set<CGWindowID>] = [:]
 
-    private var pidsWithRealWindowAnywhere: Set<pid_t> = []
-    private var isRefreshingShareableContent = false
 
     // MARK: - FIX A: event-driven pid cache
 
@@ -282,7 +250,6 @@ class AutoQuitMonitor {
         let count: Int
         let isFullscreen: Bool
         let windowIDs: Set<CGWindowID>
-        let crossSpaceAlive: Bool?
         let hasWindowOnHiddenSpace: Bool
     }
 
@@ -464,23 +431,6 @@ class AutoQuitMonitor {
         }
         RunLoop.main.add(timer!, forMode: .common)
 
-        // OPTIMIZED: trước đây timer này luôn chạy 2.5s/lần bất kể có cần hay
-        // không, và mỗi lần chạy lại tốn nhiều round-trip XPC đồng bộ
-        // (bundleIdentifier / localizedName) cho MỌI cửa sổ đang mở trên máy.
-        // Thực ra dữ liệu cross-space chỉ có ý nghĩa khi có app đang được
-        // theo dõi và hiện tại có 0 cửa sổ AX-visible (tức đang trong thời
-        // gian chờ để bị auto-quit) VÀ đã được cấp quyền Screen Recording.
-        // Nếu không rơi vào tình huống đó thì bỏ qua, tiết kiệm rất nhiều
-        // syscall mà không ảnh hưởng tính năng.
-        if #available(macOS 12.3, *) {
-            scKitTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
-                guard let self, let state = self.appState,
-                      state.isScreenRecordingGranted,
-                      !self.zeroWindowSince.isEmpty else { return }
-                self.refreshShareableContentCache()
-            }
-            RunLoop.main.add(scKitTimer!, forMode: .common)
-        }
     }
 
     // MARK: - Tick scheduling 
@@ -501,9 +451,6 @@ class AutoQuitMonitor {
         let filterMode = state.filterMode
         let appList = Set(state.appList)
         let delaySeconds = state.delaySeconds
-        let screenRecordingGranted = state.isScreenRecordingGranted
-        let scKitSnapshot = pidsWithRealWindowAnywhere
-        let knownWindowIDsSnapshot = knownWindowIDs
 
         // OPTIMIZED: đã bỏ check `cached.app.isTerminated` ở đây.
         // appCache đã được đồng bộ chính xác qua các notification
@@ -526,10 +473,7 @@ class AutoQuitMonitor {
                 candidates: candidates,
                 filterMode: filterMode,
                 appList: appList,
-                delaySeconds: delaySeconds,
-                screenRecordingGranted: screenRecordingGranted,
-                scKitSnapshot: scKitSnapshot,
-                knownWindowIDsSnapshot: knownWindowIDsSnapshot
+                delaySeconds: delaySeconds
             )
         }
     }
@@ -540,10 +484,7 @@ class AutoQuitMonitor {
         candidates: [(pid: pid_t, bundleID: String, app: NSRunningApplication)],
         filterMode: FilterMode,
         appList: Set<String>,
-        delaySeconds: Double,
-        screenRecordingGranted: Bool,
-        scKitSnapshot: Set<pid_t>,
-        knownWindowIDsSnapshot: [pid_t: Set<CGWindowID>]
+        delaySeconds: Double
     ) {
         defer {
             DispatchQueue.main.async { [weak self] in
@@ -571,21 +512,11 @@ class AutoQuitMonitor {
                 hasWindowOnHiddenSpace = hiddenSpaceWindows!.hasWindowOnHiddenSpace(c.pid)
             }
 
-            var crossSpaceAlive: Bool? = nil
-            if info.visibleCount == 0 && screenRecordingGranted {
-                if #available(macOS 12.3, *) {
-                    crossSpaceAlive = scKitSnapshot.contains(c.pid)
-                } else {
-                    crossSpaceAlive = hasAnyWindowCrossSpace(for: c.pid, knownIDs: knownWindowIDsSnapshot[c.pid] ?? [])
-                }
-            }
-
             results.append(TickResult(
                 pid: c.pid,
                 count: info.visibleCount,
                 isFullscreen: info.isFullscreen,
                 windowIDs: info.windowIDs,
-                crossSpaceAlive: crossSpaceAlive,
                 hasWindowOnHiddenSpace: hasWindowOnHiddenSpace
             ))
         }
@@ -636,15 +567,6 @@ class AutoQuitMonitor {
             if systemInFullscreen { continue }
             if knownFullscreenPids.contains(pid) { continue }
 
-            if let crossSpaceAlive = r.crossSpaceAlive, crossSpaceAlive {
-                let axApp = AXUIElementCreateApplication(pid)
-                var mainWindow: CFTypeRef?
-                let result = AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainWindow)
-                if result == .success && mainWindow != nil {
-                    continue
-                }
-            }
-
             guard let app = appCache[pid]?.app else { continue }
 
             if let firstZeroTime = zeroWindowSince[pid] {
@@ -662,17 +584,7 @@ class AutoQuitMonitor {
                     }
                 }
             } else {
-                // OPTIMIZED: đúng lúc một app rơi về 0 cửa sổ (bắt đầu đếm
-                // ngược để auto-quit), chủ động refresh ScreenCaptureKit
-                // cache một lần ngay lập tức, thay vì chỉ trông chờ vào
-                // timer 2.5s định kỳ. Điều này đảm bảo dữ liệu cross-space
-                // luôn "tươi" đúng lúc cần quyết định, tránh trường hợp
-                // quit nhầm app đang nằm ở Space khác do cache cũ/rỗng —
-                // tức là vừa tối ưu vừa đúng (hoặc đúng hơn) so với bản gốc.
                 zeroWindowSince[pid] = Date()
-                if #available(macOS 12.3, *), appState?.isScreenRecordingGranted == true {
-                    refreshShareableContentCache()
-                }
             }
         }
     }
@@ -742,33 +654,6 @@ class AutoQuitMonitor {
         return false
     }
 
-    @available(macOS 12.3, *)
-    private func refreshShareableContentCache() {
-        guard !isRefreshingShareableContent else { return }
-        isRefreshingShareableContent = true
-        Task { [weak self] in
-            defer {
-                Task { @MainActor [weak self] in
-                    self?.isRefreshingShareableContent = false
-                }
-            }
-            guard let self else { return }
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-                let pids: Set<pid_t> = Set(content.windows.compactMap { window in
-                    guard window.windowLayer == 0 else { return nil }
-                    guard window.frame.width > 1, window.frame.height > 1 else { return nil }
-                    return window.owningApplication?.processID
-                })
-                await MainActor.run {
-                    self.pidsWithRealWindowAnywhere = pids
-                }
-            } catch {
-                print("[DEBUG] ScreenCaptureKit refresh failed: \(error)")
-            }
-        }
-    }
-
     // FIX: dọn dẹp tường minh khi app thoát. Trước đây không có hàm này —
     // các NSKeyValueObservation trong policyObservers chỉ được invalidate
     // theo từng pid khi app KHÁC bị đóng (handleAppTerminated), không có
@@ -781,8 +666,6 @@ class AutoQuitMonitor {
     func stop() {
         timer?.invalidate()
         timer = nil
-        scKitTimer?.invalidate()
-        scKitTimer = nil
         spaceSettleTimer?.invalidate()
         spaceSettleTimer = nil
 
@@ -796,22 +679,6 @@ class AutoQuitMonitor {
         policyObservers.removeAll()
         observedApps.removeAll()
         appCache.removeAll()
-    }
-
-    private func hasAnyWindowCrossSpace(for pid: pid_t, knownIDs: Set<CGWindowID>) -> Bool {
-        guard !knownIDs.isEmpty else { return false }
-        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        for info in list {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid else { continue }
-            guard let windowNumberRaw = info[kCGWindowNumber as String] as? Int else { continue }
-            let windowNumber = CGWindowID(windowNumberRaw)
-            if knownIDs.contains(windowNumber) {
-                return true
-            }
-        }
-        return false
     }
 
     private func countWindows(for pid: pid_t) -> (visibleCount: Int, isFullscreen: Bool, windowIDs: Set<CGWindowID>)? {
@@ -1013,31 +880,18 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
             }
 
-            Divider()
-
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: appState.isScreenRecordingGranted ? "checkmark.circle.fill" : "info.circle.fill")
-                        .foregroundColor(appState.isScreenRecordingGranted ? .green : .secondary)
-                    Text("Screen Recording (optional)")
-                        .font(.subheadline)
-                        .bold()
-                }
-
-                Text("Not required, but improves reliability when you use multiple Desktops/Spaces — without it, an app sitting on a Desktop you're not currently viewing can occasionally be quit by mistake.")
-                    .multilineTextAlignment(.center)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                if !appState.isScreenRecordingGranted {
-                    Button("Grant Screen Recording permission") {
-                        appState.promptScreenRecording()
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
             Spacer()
         }
+    }
+}
+
+// MARK: - Update check (GitHub Releases, first launch after restart only)
+struct GitHubRelease: Decodable {
+    let tagName: String
+    let htmlUrl: String
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case htmlUrl = "html_url"
     }
 }
 
@@ -1061,21 +915,57 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.appState.checkAccessibility()
-            // OPTIMIZED: sample thực tế cho thấy checkScreenRecording()
-            // chiếm gần như toàn bộ thời gian của timer này — mỗi lần gọi
-            // là một round-trip XPC đồng bộ tới tccd (TCCAccessCheck),
-            // chặn main thread, lặp lại mỗi 2s vĩnh viễn. Quyền Screen
-            // Recording hầu như không tự mất khi app đang chạy, nên một
-            // khi đã được cấp, không cần poll lại nữa — nếu nó có bị thu
-            // hồi, các lệnh gọi ScreenCaptureKit liên quan đã có try/catch
-            // nên tự fail an toàn (xem refreshShareableContentCache()).
-            if !self.appState.isScreenRecordingGranted {
-                self.appState.checkScreenRecording()
-            }
             self.updateStatusItemVisibility()
         }
 
         registerGlobalSettingsShortcut()
+
+        checkForUpdatesIfFreshBoot()
+    }
+
+    // MARK: - Update check: only on the first TrueClose launch after a restart.
+    // A manual relaunch (quit + reopen, or a new build via swift run) does not
+    // trigger it, and a version the user already dismissed is not shown again,
+    // so the notification never nags.
+    private func currentBootTime() -> Int64? {
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &tv, &size, nil, 0) == 0 else { return nil }
+        return Int64(tv.tv_sec)
+    }
+
+    private func checkForUpdatesIfFreshBoot() {
+        // Not the first launch since boot -> stay silent.
+        guard let bootTime = currentBootTime() else { return }
+        let defaults = UserDefaults.standard
+        guard defaults.integer(forKey: "lastSeenBootTime") != bootTime else { return }
+        // Record the boot now, so a second launch in the same boot session
+        // (e.g. after quitting and reopening) does not check again.
+        defaults.set(bootTime, forKey: "lastSeenBootTime")
+
+        guard let url = URL(string: "https://api.github.com/repos/nhatnam7kz/TrueClose/releases/latest") else { return }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            guard let data,
+                  let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else { return }
+            let latest = release.tagName.trimmingCharacters(in: CharacterSet(charactersIn: "v"))
+            let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+            guard latest.compare(current, options: .numeric) == .orderedDescending else { return }
+            // Already shown (and dismissed) for this version -> don't repeat.
+            guard defaults.string(forKey: "lastNotifiedUpdateVersion") != latest else { return }
+            defaults.set(latest, forKey: "lastNotifiedUpdateVersion")
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "TrueClose \(latest) is available"
+                alert.informativeText = "You're on \(current). Download the new version from GitHub?"
+                alert.addButton(withTitle: "Download")
+                alert.addButton(withTitle: "Later")
+                if alert.runModal() == .alertFirstButtonReturn,
+                   let page = URL(string: release.htmlUrl) {
+                    NSWorkspace.shared.open(page)
+                }
+            }
+        }.resume()
     }
 
     // FIX: dọn dẹp tường minh khi app thoát, thay vì để mặc cho thứ tự
@@ -1093,7 +983,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func handleAppDidBecomeActive() {
         appState.checkAccessibility()
-        appState.checkScreenRecording()
         updateStatusItemVisibility()
     }
 
